@@ -32,7 +32,7 @@ public class EmailJsService : IEmailService
         var publicKey  = Environment.GetEnvironmentVariable("EMAILJS_PUBLIC_KEY")  ?? _config["EmailJS:PublicKey"];
         var privateKey = Environment.GetEnvironmentVariable("EMAILJS_PRIVATE_KEY") ?? _config["EmailJS:PrivateKey"];
 
-        if (string.IsNullOrWhiteSpace(serviceId) || string.IsNullOrWhiteSpace(privateKey))
+        if (string.IsNullOrWhiteSpace(serviceId) || string.IsNullOrWhiteSpace(templateId) || string.IsNullOrWhiteSpace(privateKey))
             throw new InvalidOperationException("EmailJS configuration is missing.");
 
         var payload = new
@@ -43,8 +43,13 @@ public class EmailJsService : IEmailService
             accessToken = privateKey,
             template_params = new
             {
+                email = toEmail,
                 to_email = toEmail,
+                user_email = toEmail,
                 otp_code = otpCode,
+                passcode = otpCode,
+                code = otpCode,
+                otp = otpCode,
                 subject = templateType == "register" ? "Your InkWell Verification Code" : "Reset Your InkWell Password",
                 purpose = templateType == "register" ? "account verification" : "password reset"
             }
