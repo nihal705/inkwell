@@ -1923,6 +1923,11 @@ function authPage(mode) {
 
     // REGISTRATION WITH EMAIL OTP
     if (!otpSent) {
+      if (!/^(?=.*[A-Za-z])(?=.*\d).{8,}$/.test(formData.password || "")) {
+        toast("Password must be at least 8 characters and include a letter and a number.", "error");
+        $("#auth-password")?.focus();
+        return;
+      }
       btn.disabled = true;
       btn.textContent = "Sending code…";
       try {
