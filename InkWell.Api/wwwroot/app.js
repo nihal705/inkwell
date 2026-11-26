@@ -283,7 +283,7 @@ async function api(url, options = {}) {
 
   if (method === "GET") {
     setCache(url, data);
-  } else {
+  } else if (!url.endsWith("/summarize")) {
     // Invalidate cache on mutations (create, edit, delete, role changes)
     invalidateApiCache();
   }
@@ -362,14 +362,27 @@ function markdown(text) {
 }
 
 // ==================== EDITORIAL SUMMARY GENERATOR ====================
-function generateSummary(content, title = "") {
-  if (!content) return "A compelling long-form exploration on InkWell.";
+const SUMMARY_STOP_WORDS = new Set([
+  "the", "and", "for", "that", "this", "with", "you", "your", "are", "was",
+  "were", "have", "has", "had", "from", "they", "their", "them", "been",
+  "will", "would", "could", "should", "about", "into", "more", "than", "when",
+  "what", "which", "where", "while", "how", "why", "who", "not", "but", "all",
+  "can", "just", "like", "one", "out", "over", "some", "such", "only", "very",
+  "even", "also", "because", "then", "there", "these", "those", "being", "its",
+  "most", "many", "much", "make", "made", "still", "every", "into", "other",
+]);
+
+function extractCleanParagraphs(content, title = "") {
   let text = content
-    .replace(/!\[.*?\]\(.*?\)/g, "")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s*Keywords:.*$/gim, "")
+    .replace(/^\s*\*?\((?:To be continued|The End).*?\)\*?\s*$/gim, "")
     .replace(/^#+\s+.*$/gm, "")
     .replace(/^>\s+.*$/gm, "")
-    .replace(/^\s*[-*+]\s+/gm, "")
+    .replace(/^.*:\s*$/gm, "")
+    .replace(/^\s*(?:[-*+]|\d+\.)\s+/gm, "\n")
     .replace(/[#*_`]/g, "")
     .replace(/\r\n|\r/g, "\n");
 
@@ -378,29 +391,119 @@ function generateSummary(content, title = "") {
     text = text.replace(new RegExp(`^\\s*${escTitle}\\s*`, "i"), "");
   }
 
-  const paragraphs = text
+  return text
     .split(/\n\s*\n/)
     .map((p) => p.replace(/\s+/g, " ").trim())
     .filter(
       (p) =>
-        p.length > 50 &&
-        !p.startsWith("!") &&
+        p.length > 45 &&
         !p.startsWith("Photo") &&
         !p.startsWith("Image") &&
         !p.startsWith("Figure"),
     );
+}
 
+function generateSummary(content, title = "") {
+  if (!content) return "A compelling long-form exploration on InkWell.";
+  const paragraphs = extractCleanParagraphs(content, title);
   if (paragraphs.length === 0) return "A compelling long-form exploration on InkWell.";
 
-  const hookText = paragraphs.slice(0, 2).join(" ");
-  const sentences = hookText.match(/[^.!?]+[.!?]+/g) || [paragraphs[0]];
+  const candidates = [];
+  const docFreq = {};
+  const titleWords = new Set(
+    (title.toLowerCase().match(/\b[a-z]{3,}\b/g) || []).filter(
+      (w) => !SUMMARY_STOP_WORDS.has(w),
+    ),
+  );
 
-  const cleanSentences = sentences
-    .map((s) => s.trim())
-    .filter((s) => s.length > 25 && !s.includes("http"));
+  paragraphs.forEach((para, pIdx) => {
+    // Protect domain dots and numbers (e.g. Node.js, gnihal.dev, 3.5) from splitting sentences.
+    const protectedText = para
+      .replace(/([A-Za-z0-9-])\.([A-Za-z0-9-])/g, "$1\u0000$2")
+      .replace(/([.!?]+)(?=\s+|$)/g, "$1\n");
 
-  const summary = cleanSentences.slice(0, 3).join(" ");
-  return summary || paragraphs[0];
+    const rawSentences = protectedText
+      .split("\n")
+      .map((s) => s.replace(/\u0000/g, ".").trim())
+      .filter(Boolean);
+
+    rawSentences.forEach((sentence, sIdx) => {
+      if (
+        sentence.length < 50 ||
+        sentence.length > 240 ||
+        sentence.endsWith("?") ||
+        sentence.endsWith(":") ||
+        /^[A-Za-z0-9\s/-]{2,30}:\s/.test(sentence) ||
+        /^["'“]/.test(sentence) ||
+        /https?:\/\//i.test(sentence)
+      ) {
+        return;
+      }
+      const words = (sentence.toLowerCase().match(/\b[a-z]{3,}\b/g) || []).filter(
+        (w) => !SUMMARY_STOP_WORDS.has(w),
+      );
+      if (words.length < 6) return;
+
+      const unique = new Set(words);
+      unique.forEach((w) => {
+        docFreq[w] = (docFreq[w] || 0) + 1;
+      });
+      candidates.push({ sentence, pIdx, sIdx, words: [...unique] });
+    });
+  });
+
+  if (candidates.length === 0) {
+    return paragraphs[0].slice(0, 320).trim();
+  }
+  if (candidates.length <= 3) {
+    return candidates.map((c) => c.sentence).join(" ");
+  }
+
+  candidates.forEach((c) => {
+    let score = 0;
+    c.words.forEach((w) => {
+      score += docFreq[w] || 1;
+      if (titleWords.has(w)) score += 3;
+    });
+    score /= Math.sqrt(c.words.length);
+    if (c.sIdx === 0 && c.pIdx > 0) score *= 1.15;
+    if (/^(?:And|But|So|Yet|There|Those|These)\b/.test(c.sentence)) score *= 0.65;
+    c.score = score;
+  });
+
+  // Sample top sentences across opening, middle, and closing sections for a true whole-article summary.
+  const total = candidates.length;
+  const buckets = [
+    candidates.slice(0, Math.max(1, Math.floor(total * 0.33))),
+    candidates.slice(Math.max(1, Math.floor(total * 0.33)), Math.max(2, Math.floor(total * 0.72))),
+    candidates.slice(Math.max(2, Math.floor(total * 0.72))),
+  ];
+
+  const picked = [];
+  const seen = new Set();
+  buckets.forEach((bucket) => {
+    const best = [...bucket]
+      .filter((c) => !seen.has(c.sentence))
+      .sort((a, b) => b.score - a.score)[0];
+    if (best) {
+      seen.add(best.sentence);
+      picked.push(best);
+    }
+  });
+
+  if (picked.length < 3) {
+    [...candidates]
+      .sort((a, b) => b.score - a.score)
+      .forEach((c) => {
+        if (picked.length < 3 && !seen.has(c.sentence)) {
+          seen.add(c.sentence);
+          picked.push(c);
+        }
+      });
+  }
+
+  picked.sort((a, b) => a.pIdx - b.pIdx || a.sIdx - b.sIdx);
+  return picked.map((c) => c.sentence).join(" ");
 }
 
 // ==================== HOUSE ADS ====================
@@ -1345,13 +1448,40 @@ async function postPage(id) {
 
     // Summary
     $$(".summary-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const summary = generateSummary(p.content, p.title);
-        openSummaryModal(
-          p.title,
-          p.author.displayName || p.author.username,
-          summary,
-        );
+      btn.addEventListener("click", async () => {
+        const authorName = p.author.displayName || p.author.username;
+        if (p._aiSummary) {
+          return openSummaryModal(p.title, authorName, p._aiSummary);
+        }
+        const allBtns = $$(".summary-btn");
+        const origLabel = btn.textContent;
+        allBtns.forEach((b) => {
+          b.textContent = "✨ Summarizing...";
+          b.disabled = true;
+          b.style.opacity = "0.7";
+        });
+        let summary = "";
+        try {
+          const response = await api(`/api/posts/${p.id}/summarize`, {
+            method: "POST",
+          });
+          if (response?.summary?.trim()) {
+            summary = response.summary.trim();
+            p._aiSummary = summary;
+          }
+        } catch {
+          // Fall back seamlessly to local multi-section summary if AI endpoint is unavailable.
+        } finally {
+          allBtns.forEach((b) => {
+            b.textContent = origLabel;
+            b.disabled = false;
+            b.style.opacity = "";
+          });
+        }
+        if (!summary) {
+          summary = generateSummary(p.content, p.title);
+        }
+        openSummaryModal(p.title, authorName, summary);
       });
     });
 
