@@ -19,17 +19,13 @@ public class ContactController(IEmailService emailService) : ControllerBase
     {
         if (!ModelState.IsValid) return BadRequest(new { message = "Please fill all fields correctly." });
 
-        var adminEmail = Environment.GetEnvironmentVariable("ADMIN_EMAIL") ?? "admin@inkwell.local";
-        
-        var body = $"New message from InkWell Contact Form:\n\n" +
-                   $"Name: {request.Name}\n" +
-                   $"Email: {request.Email}\n\n" +
-                   $"Message:\n{request.Message}";
+        var adminEmail = Environment.GetEnvironmentVariable("CONTACT_EMAIL")
+            ?? Environment.GetEnvironmentVariable("ADMIN_EMAIL")
+            ?? "admin@inkwell.local";
 
         try
         {
-            // Uses your existing EmailJS service to send to the Admin
-            await emailService.SendOtpEmailAsync(adminEmail, body);
+            await emailService.SendContactMessageAsync(adminEmail, request.Name, request.Email, request.Message);
             return Ok(new { message = "Message sent successfully." });
         }
         catch (Exception ex)

@@ -81,7 +81,7 @@ public class AuthController(AppDbContext db, IJwtService jwt, IPasswordHasher ha
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[EmailJS] Failed to send register OTP to {emailAddr}: {ex.Message}");
+            Console.WriteLine($"[Resend] Failed to send register OTP to {emailAddr}: {ex.Message}");
             return StatusCode(500, new { message = "Could not send the verification email. Please check the address or try again." });
         }
 
@@ -283,7 +283,7 @@ public class AuthController(AppDbContext db, IJwtService jwt, IPasswordHasher ha
         catch (Exception ex)
         {
             // Log to console for debugging; do not reveal to client
-            Console.WriteLine($"[EmailJS] Failed to send OTP to {user.Email}: {ex.Message}");
+            Console.WriteLine($"[Resend] Failed to send OTP to {user.Email}: {ex.Message}");
             return StatusCode(500, new { message = "Could not send the email. Please try again later." });
         }
 
