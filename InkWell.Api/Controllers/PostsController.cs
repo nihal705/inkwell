@@ -100,70 +100,122 @@ public class PostsController(AppDbContext db, AppCache appCache) : ControllerBas
         return Ok(posts.Select(x => ApiMapper.Post(x, true)));
     }
 
+    private static readonly string[] SummaryModels =
+    [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b"
+    ];
+
     // ============================================
     // AI SUMMARY (GROQ)
     // ============================================
     [AllowAnonymous, HttpPost("{id:int}/summarize")]
     public async Task<IActionResult> Summarize(int id, [FromServices] IHttpClientFactory httpClientFactory)
     {
-        var post = await db.Posts.FindAsync(id);
+        var post = await db.Posts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id);
         if (post == null) return NotFound(new { message = "Post not found." });
 
-        // 1. Strip Markdown so we don't send #, *, or links to the AI
-        var cleanText = Regex.Replace(post.Content, @"!\[.*?\]\(.*?\)|\[([^\]]+)\]\([^)]+\)|^#+\s+.*$|^\s*[-*+]\s+|[#*_>`]", "", RegexOptions.Multiline);
-        cleanText = Regex.Replace(cleanText, @"\s+", " ").Trim();
+        var mine = User.Identity?.IsAuthenticated == true && (User.UserId() == post.AuthorId || User.IsInRole("Admin"));
+        if (post.Status != "Published" && !mine)
+            return NotFound(new { message = "That article is not available." });
 
-        // Limit text length to avoid exceeding token limits (approx 4000 words)
-        if (cleanText.Length > 16000) cleanText = cleanText.Substring(0, 16000);
+        var cacheKey = $"post_summary_{id}";
+        if (post.Status == "Published" && appCache.Raw.TryGetValue(cacheKey, out string? cachedSummary) && !string.IsNullOrWhiteSpace(cachedSummary))
+            return Ok(new { summary = cachedSummary });
+
+        var cleanText = CleanMarkdownForSummary(post.Content);
+        if (string.IsNullOrWhiteSpace(cleanText))
+            return BadRequest(new { message = "Article has insufficient text to summarize." });
 
         var apiKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
         if (string.IsNullOrWhiteSpace(apiKey))
             return StatusCode(500, new { message = "Groq API key is missing." });
 
         var client = httpClientFactory.CreateClient();
-
-        // 2. Build the request for Groq (OpenAI-compatible format)
-        var requestBody = new
+        foreach (var model in SummaryModels)
         {
-            model = "openai/gpt-oss-20b",
-            messages = new[]
+            var summary = await TryGenerateGroqSummaryAsync(client, apiKey, model, post.Title, cleanText);
+            if (!string.IsNullOrWhiteSpace(summary))
             {
-                new { role = "system", content = "You are an expert editor. Summarize the following article in 2 to 3 sentences. Make it engaging, smooth, and professional. Do not use introductory phrases like 'This article is about'. Just give the summary." },
-                new { role = "user", content = cleanText }
+                if (post.Status == "Published")
+                    appCache.Raw.Set(cacheKey, summary, TimeSpan.FromHours(24));
+                return Ok(new { summary });
+            }
+        }
+
+        return StatusCode(502, new { message = "Failed to generate summary from AI service." });
+    }
+
+    static string CleanMarkdownForSummary(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return "";
+        var text = Regex.Replace(content, @"```[\s\S]*?```", " ");
+        text = Regex.Replace(text, @"!\[[^\]]*\]\([^)]*\)", "");
+        text = Regex.Replace(text, @"\[([^\]]+)\]\([^)]*\)", "$1");
+        text = Regex.Replace(text, @"^\s*Keywords:.*$", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"^\s*#+\s+", "", RegexOptions.Multiline);
+        text = Regex.Replace(text, @"^\s*[-*+]\s+", "", RegexOptions.Multiline);
+        text = Regex.Replace(text, @"[#*_>`]", "");
+        text = Regex.Replace(text, @"\s+", " ").Trim();
+        return text.Length > 10000 ? text[..10000] : text;
+    }
+
+    static async Task<string?> TryGenerateGroqSummaryAsync(HttpClient client, string apiKey, string model, string title, string cleanText)
+    {
+        var messages = new[]
+        {
+            new
+            {
+                role = "system",
+                content = "You are a senior editor at InkWell magazine. Summarize the entire article in 2 to 3 crisp, engaging sentences (45 to 75 words total). Capture the full arc—the central premise, key developments or examples, and concluding takeaway—rather than just restating the opening paragraph. Write naturally in editorial abstract style without cliché openers ('This article is about', 'In this piece', 'The author explores') and without inventing facts."
             },
-            temperature = 0.5,
-            max_tokens = 150
+            new { role = "user", content = $"Title: {title}\n\nArticle:\n{cleanText}" }
         };
 
-        var request = new HttpRequestMessage(HttpMethod.Post, "https://api.groq.com/openai/v1/chat/completions");
+        var isReasoningModel = model.Contains("gpt-oss", StringComparison.OrdinalIgnoreCase);
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = model,
+            ["messages"] = messages,
+            ["temperature"] = 0.35,
+            // Reasoning models spend completion budget on chain-of-thought before emitting content.
+            ["max_tokens"] = isReasoningModel ? 1024 : 500
+        };
+        if (isReasoningModel)
+            payload["reasoning_effort"] = "low";
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.groq.com/openai/v1/chat/completions");
         request.Headers.Add("Authorization", $"Bearer {apiKey}");
-        request.Content = new StringContent(JsonSerializer.Serialize(requestBody), Encoding.UTF8, "application/json");
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
         try
         {
-            var response = await client.SendAsync(request);
-            var responseString = await response.Content.ReadAsStringAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            using var response = await client.SendAsync(request, cts.Token);
+            var responseString = await response.Content.ReadAsStringAsync(cts.Token);
 
             if (!response.IsSuccessStatusCode)
             {
-                Console.WriteLine($"Groq Error: {responseString}");
-                return StatusCode(500, new { message = "Failed to generate summary from Groq." });
+                Console.WriteLine($"Groq Error ({model}): {responseString}");
+                return null;
             }
 
-            // 3. Parse the response
             using var jsonDoc = JsonDocument.Parse(responseString);
-            var summary = jsonDoc.RootElement
+            var rawContent = jsonDoc.RootElement
                 .GetProperty("choices")[0]
                 .GetProperty("message")
                 .GetProperty("content")
                 .GetString();
 
-            return Ok(new { summary = summary?.Trim() });
+            if (string.IsNullOrWhiteSpace(rawContent)) return null;
+            var cleaned = Regex.Replace(rawContent, @"<think>[\s\S]*?</think>", "").Trim();
+            return string.IsNullOrWhiteSpace(cleaned) ? null : cleaned;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"Summary Exception: {ex.Message}");
-            return StatusCode(500, new { message = "An error occurred while generating the summary." });
+            Console.WriteLine($"Summary Exception ({model}): {ex.Message}");
+            return null;
         }
     }
 

@@ -20,6 +20,7 @@ public class AppCache(IMemoryCache cache)
     public void InvalidatePostDetail(int id)
     {
         cache.Remove($"post_detail_{id}");
+        cache.Remove($"post_summary_{id}");
         InvalidatePosts();
     }
 
